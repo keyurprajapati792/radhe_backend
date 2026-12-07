@@ -11,18 +11,13 @@ import { DateTime } from "luxon";
 const APP_TIMEZONE = "Asia/Kolkata";
 
 class SchedulerService {
-  // Helpers
+  // ── Helpers ──────────────────────────────────────────────
   getDayTime(date, timeStr) {
     const [h, m] = timeStr.split(":").map(Number);
 
-    const dt = DateTime.fromJSDate(date, { zone: APP_TIMEZONE }).set({
-      hour: h,
-      minute: m,
-      second: 0,
-      millisecond: 0,
-    });
-
-    return dt.toJSDate();
+    return DateTime.fromJSDate(date, { zone: APP_TIMEZONE })
+      .set({ hour: h, minute: m, second: 0, millisecond: 0 })
+      .toJSDate();
   }
 
   isHoliday(date, holidays) {
@@ -110,7 +105,7 @@ class SchedulerService {
     return current;
   }
 
-  //Time Engine
+  // ── Time engine ──────────────────────────────────────────
   calculateDuration(process, quantity) {
     return process.cycleTime * quantity;
   }
@@ -162,12 +157,8 @@ class SchedulerService {
     return current;
   }
 
-  // ── CHANGED: renamed from computeWorkingSegments. Now only closes a
-  // segment when the CALENDAR DAY actually changes (overnight or a
-  // holiday skip) — a break within the same working day no longer ends
-  // a segment, it's just absorbed into it like addWorkingSeconds already
-  // does. This is what decides how many ProductionSlot docs a step gets:
-  // one per real working day, not one per break-free stretch. ─────────
+  // Splits a span into one segment per calendar working day.
+  // Breaks within a day do not close a segment.
   computeDaySegments(startTime, seconds, config, holidays) {
     const dayKeyOf = (d) =>
       DateTime.fromJSDate(d, { zone: APP_TIMEZONE }).toISODate();
@@ -188,9 +179,6 @@ class SchedulerService {
         segmentStart = new Date(current);
         segmentDayKey = dayKey;
       } else if (dayKey !== segmentDayKey) {
-        // a real day boundary was crossed (overnight or holiday skip) —
-        // close the segment here. A break landing us later the same day
-        // never reaches this branch, since dayKey stays identical.
         segments.push({ startTime: segmentStart, endTime: lastPoint });
         segmentStart = new Date(current);
         segmentDayKey = dayKey;
@@ -239,7 +227,7 @@ class SchedulerService {
     return segments;
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
+  // ── Machines ─────────────────────────────────────────────
   async hasMachineConflict(
     machineId,
     startTime,
@@ -276,7 +264,6 @@ class SchedulerService {
     return null;
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
   async findMachineSlot(
     machineId,
     desiredStart,
@@ -314,7 +301,6 @@ class SchedulerService {
     }
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
   async findBestMachine(
     process,
     desiredStart,
@@ -360,7 +346,7 @@ class SchedulerService {
     return best;
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
+  // ── Workers ──────────────────────────────────────────────
   async hasWorkerConflict(
     workerId,
     startTime,
@@ -375,7 +361,7 @@ class SchedulerService {
       plannedEndTime: { $gt: startTime },
     }).sort({ plannedEndTime: 1 });
 
-    if (dbConflict) return dbConflict; // return the doc, not just true
+    if (dbConflict) return dbConflict;
 
     const memoryConflict = reservedWorkers.find(
       (w) =>
@@ -387,10 +373,6 @@ class SchedulerService {
     return memoryConflict ? { plannedEndTime: memoryConflict.endTime } : null;
   }
 
-  // ── UNCHANGED — still takes an explicit startTime/endTime window, so
-  // calling it once per day-segment (instead of once for the whole
-  // multi-day span) is all that's needed to get independent per-day
-  // worker search; nothing inside this function changes. ─────────────
   async getAvailableWorkers(
     startTime,
     endTime,
@@ -408,7 +390,7 @@ class SchedulerService {
       status: { $nin: ["leave", "terminated"] },
     });
 
-    const usedWorkerIds = new Set(); // one worker can't fill two rows in the same step
+    const usedWorkerIds = new Set();
     const assignments = [];
 
     for (const requirement of manpowerRequirements) {
@@ -445,7 +427,6 @@ class SchedulerService {
         }
       }
 
-      // Record the shortfall per-skill rather than silently under-filling
       for (let i = filled; i < needed; i++) {
         assignments.push({
           worker: null,
@@ -459,7 +440,6 @@ class SchedulerService {
     return assignments;
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
   createWorkerAssignments(assignments) {
     return assignments
       .filter((a) => a.worker)
@@ -470,7 +450,6 @@ class SchedulerService {
       }));
   }
 
-  // ── UNCHANGED ──────────────────────────────────────────────────
   manpowerCounts(manpowerRequirements, assignments) {
     const needed = (manpowerRequirements || []).reduce(
       (sum, r) => sum + r.count,
@@ -480,10 +459,11 @@ class SchedulerService {
     return { needed, filled };
   }
 
-  // ── CHANGED: the machine is still found/reserved once for the FULL
-  // multi-day span (unchanged findBestMachine call), but the step now
-  // gets one ProductionSlot per calendar working day it touches, each
-  // with its own independently-searched worker assignment. ───────────
+  // ── Scheduling ───────────────────────────────────────────
+  // Flow production:
+  //  - prevCycleTime   -> offset until the first item reaches the next step
+  //  - bottleneckCycle -> slowest cycle time seen upstream; sets the arrival
+  //                       rate of items and therefore the step duration
   async scheduleJob(jobId, locationId) {
     const job = await Job.findById(jobId);
     if (!job) throw new Error("Job not found");
@@ -507,6 +487,7 @@ class SchedulerService {
 
     let prevStepStart = null;
     let prevCycleTime = null;
+    let bottleneckCycle = 0;
 
     for (const step of steps) {
       const cycleTimeSec = step.processId.cycleTime;
@@ -521,10 +502,7 @@ class SchedulerService {
               holidays,
             );
 
-      const effectiveCycleTime =
-        prevCycleTime === null
-          ? cycleTimeSec
-          : Math.max(cycleTimeSec, prevCycleTime);
+      const effectiveCycleTime = Math.max(cycleTimeSec, bottleneckCycle);
 
       const durationSec =
         (job.quantity - 1) * effectiveCycleTime + cycleTimeSec;
@@ -549,7 +527,6 @@ class SchedulerService {
         endTime: machineResult.endTime,
       });
 
-      // NEW: split the machine's full span into per-day working segments
       const daySegments = this.computeDaySegments(
         machineResult.startTime,
         durationSec,
@@ -557,12 +534,6 @@ class SchedulerService {
         holidays,
       );
 
-      // NEW: one ProductionSlot per day segment. Workers are searched
-      // independently for each day — a worker filling today's portion
-      // may not be free tomorrow, so a different one can be picked for
-      // the next day's slot. Each slot also gets its own
-      // producedQty/rejectQty/reworkQty/approvedQty for shopfloor
-      // reporting per day.
       const segmentSlots = [];
       let stepUnderstaffed = false;
       let understaffedInfo = null;
@@ -614,8 +585,6 @@ class SchedulerService {
         segmentSlots.push(slotDoc);
       }
 
-      // NEW: drop any leftover day-slots from a previous run that had
-      // more days than this run needs (e.g. quantity was reduced)
       await ProductionSlot.deleteMany({
         jobStepId: step._id,
         segmentIndex: { $gte: daySegments.length },
@@ -641,17 +610,14 @@ class SchedulerService {
 
       prevStepStart = machineResult.startTime;
       prevCycleTime = cycleTimeSec;
+      bottleneckCycle = effectiveCycleTime;
     }
 
     return schedule;
   }
 
-  // ── CHANGED: same per-day-segment slot creation as scheduleJob,
-  // grafted onto the priority-aware rebuild. A step is now considered
-  // "in-flight" if ANY of its day-segments is running; when that's the
-  // case the whole step is frozen (same as before), sourcing the freeze
-  // floor from the LAST segment's planned end (the full step's end),
-  // not just the running segment's end. ──────────────────────────────
+  // A step with any running day-segment is frozen; the freeze floor is the
+  // last segment's planned end.
   async rebuildSchedule(locationId) {
     const config = await WorkConfig.findOne({ locationId });
     if (!config) throw new Error("Work configuration not found");
@@ -725,6 +691,7 @@ class SchedulerService {
 
       let prevStepStart = null;
       let prevCycleTime = null;
+      let bottleneckCycle = 0;
       let jobFreezeFloor = baseStart;
 
       for (const step of jobSteps) {
@@ -733,10 +700,6 @@ class SchedulerService {
         );
         const cycleTimeSec = step.processId.cycleTime;
 
-        // NEW: a step maps to N day-segment slots now. If any of them is
-        // running, freeze the whole step — same behavior as before, just
-        // sourcing the freeze floor from the LAST segment's planned end
-        // (the full multi-day step's end) instead of a single doc.
         const runningSeg = stepSlots.find((s) => s.status === "running");
 
         if (runningSeg) {
@@ -744,6 +707,7 @@ class SchedulerService {
           prevStepStart =
             runningSeg.actualStartTime || runningSeg.plannedStartTime;
           prevCycleTime = cycleTimeSec;
+          bottleneckCycle = Math.max(bottleneckCycle, cycleTimeSec);
           jobFreezeFloor = lastSeg.plannedEndTime;
           continue;
         }
@@ -761,10 +725,7 @@ class SchedulerService {
         const flooredStart =
           desiredStart < jobFreezeFloor ? jobFreezeFloor : desiredStart;
 
-        const effectiveCycleTime =
-          prevCycleTime === null
-            ? cycleTimeSec
-            : Math.max(cycleTimeSec, prevCycleTime);
+        const effectiveCycleTime = Math.max(cycleTimeSec, bottleneckCycle);
 
         const durationSec =
           (job.quantity - 1) * effectiveCycleTime + cycleTimeSec;
@@ -797,7 +758,6 @@ class SchedulerService {
           endTime: machineResult.endTime,
         });
 
-        // NEW: split into per-day segments
         const daySegments = this.computeDaySegments(
           machineResult.startTime,
           durationSec,
@@ -810,7 +770,6 @@ class SchedulerService {
         for (let segIndex = 0; segIndex < daySegments.length; segIndex++) {
           const seg = daySegments[segIndex];
 
-          // NEW: independent worker search per day-segment
           const assignments = await this.getAvailableWorkers(
             seg.startTime,
             seg.endTime,
@@ -869,8 +828,6 @@ class SchedulerService {
           );
         }
 
-        // NEW: drop stale pending day-slots left over from a previous
-        // run that had more days than this run needs
         await ProductionSlot.deleteMany({
           jobStepId: step._id,
           status: "pending",
@@ -895,6 +852,7 @@ class SchedulerService {
 
         prevStepStart = machineResult.startTime;
         prevCycleTime = cycleTimeSec;
+        bottleneckCycle = effectiveCycleTime;
       }
     }
 
