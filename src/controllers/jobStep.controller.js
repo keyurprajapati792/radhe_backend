@@ -14,9 +14,9 @@ class JobStepController {
     }
   }
 
-  async updateJobCard(req, res) {
+  async updateJobstep(req, res) {
     try {
-      const response = await JobStepService.updateJobCard(req.body);
+      const response = await JobStepService.updateJobstep(req.body);
 
       return res.status(200).json(response);
     } catch (err) {

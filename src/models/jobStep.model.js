@@ -34,6 +34,9 @@ const jobStepSchema = new mongoose.Schema(
       enum: ["planned", "pending", "running", "hold", "completed"],
       default: "planned",
     },
+    remarks: {
+      type: String,
+    },
   },
   { timestamps: true },
 );
